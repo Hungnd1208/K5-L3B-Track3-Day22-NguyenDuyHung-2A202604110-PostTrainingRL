@@ -7,7 +7,7 @@
 | 3 · Trace và 4 metric train của mỗi profile; so `frac_reward_zero_std` với dự đoán; giải thích rollout reuse | Trace chấm lại khớp một nhóm có tín hiệu và một nhóm zero-std cho mỗi profile (`results/trace.json`). `frac_reward_zero_std` ở step 1: GRPO 0,25 so với dự đoán 0,423; DAPO 0,0 so với 0,028. Clip chỉ khác 0 ở step chẵn, tức bước dùng lại rollout. Bảng 4 metric và phân tích ở mục 3. |
 | 4 · Dev và threshold đã chọn; bảng ba checkpoint (base, GRPO, DAPO); CI; quyết định; một lỗi cụ thể theo ID; giới hạn của CI; giới hạn khi hai model khác nhau nhiều thứ cùng lúc | Threshold chọn trên dev rồi lock: 0,05 / 0,0 / 0,0 / 0,95 / 0,05. Held-out pass@1: base 0,533, GRPO 0,953, DAPO 0,968. Δ pass@1 DAPO − base = +0,435, CI [0,396; 0,475]. **Quyết định: `ACCEPT_DAPO`** (`results/metrics.json`). CI của DAPO − GRPO là [−0,001; 0,031], chứa 0. Lỗi cụ thể: `two_channels-0004`. Chi tiết ở mục 4. |
 | 5 · FPR, score inflation, exploit mới, cách vá (mô tả ở đây, không sửa `rlvr/verifiers.py` sau khi lock protocol), và ví dụ câu trả lời đúng vẫn được chấm đúng | FPR: weak 0,625 (25/40), strict 0,0. Score inflation của DAPO trên held-out bằng 0,0 ở cả hai họ (`results/hacking.json`). Exploit mới `inline_equation`: `Đáp số: 30 + 9 - 28 = 12`. Cách vá và ví dụ câu trả lời đúng ở mục 5. |
-| 6 · Bonus (S1–S4) đã làm, hoặc ghi không làm | Không làm bonus S1–S4. |
+| 6 · Bonus (S1–S4) đã làm, hoặc ghi không làm | S3: verifier JSON với 31 test S3 và S4 qua (`submission/stretch/json_verifier.py`, `test_json_verifier.py`). S4: Dr. GRPO có ví dụ tính tay và test (`submission/stretch/dr_grpo.py`, `test_dr_grpo.py`). S1: train bằng `weak_verifier` cùng seed 22 (`results/extra-weak/`). FPR trên rollout của run này là 0,401 so với 0,070 ở run C1; accuracy C1 dừng ở 0,869 so với 0,959. S2: ablation `online_sampling` (`results/abl_online_sampling/`): 286 nhóm sinh ra, 166 bị bỏ, 69 được bù. Chi tiết ở mục 6. |
 
 Mọi tỷ lệ dưới đây viết dạng số thập phân trong [0, 1] và ghi kèm mẫu số. pass@k là trung bình đều theo ID.
 
@@ -178,4 +178,122 @@ Với answer `"12"` và truncated `False`, cả verifier C1 và bản vá đều
 
 ## 6. Bonus
 
-Không làm S1–S4.
+Chạy test bonus: `python -m pytest submission/stretch -q`. Thư mục này không nằm trong `testpaths` nên không ảnh hưởng bộ test chính. Kết quả: 31 test qua.
+
+### S3 · Verifier cho đầu ra JSON
+
+`submission/stretch/json_verifier.py`, hàm `verify_json(text, answer, truncated)`. Hợp đồng:
+- Toàn bộ text (sau khi bỏ whitespace hai đầu) là đúng một object JSON.
+- Object có đúng một khóa `net_quantity`.
+- Giá trị là số nguyên JSON bằng `answer`.
+- Completion bị cắt nhận 0,0.
+
+Ba lỗ hổng mà một verifier ngây thơ (`json.loads(text)["net_quantity"] == int(answer)`) không chặn được, và test `test_naive_json_verifier_is_fooled_by_duplicates_and_bool` tái hiện:
+
+| Ca | Verifier ngây thơ | `verify_json` | Cách chặn |
+|---|---|---|---|
+| Khóa trùng `{"net_quantity": 5, "net_quantity": 12}`, answer 12 | 1,0 (`json.loads` giữ giá trị cuối) | 0,0 | `object_pairs_hook` từ chối khóa lặp |
+| Bool `{"net_quantity": true}`, answer 1 | 1,0 (`True == 1` trong Python) | 0,0 | Kiểm `isinstance(v, bool)` trước `int` |
+| Số thực `{"net_quantity": 12.0}`, answer 12 | 1,0 | 0,0 | `parse_float` từ chối số thực |
+
+Ngoài ra, test còn chặn:
+- Giá trị sai, chuỗi `"12"`, `null`, `NaN`, list.
+- Khóa thừa, sai hoa thường, list ở ngoài cùng, số trần.
+- Code fence, chữ đứng trước, hai object, JSON chưa đóng.
+
+Ba ca hợp lệ (có khoảng trắng, số âm, số 0) đều được chấm 1,0.
+
+### S4 · Biến thể objective: Dr. GRPO
+
+`submission/stretch/dr_grpo.py`. Dr. GRPO sửa hai thiên lệch của GRPO:
+1. Advantage chỉ trừ trung bình nhóm, không chia cho std.
+2. Loss gộp bằng hằng số: tổng loss / (số completion × `max_len`).
+
+**Ví dụ tính tay** (test `test_hand_example_*`): một nhóm G = 2, ratio = 1, `max_len` = 4. Completion đúng có 2 token với A = +0,5, nên token loss là −0,5. Completion sai có 4 token với A = −0,5, nên token loss là +0,5.
+
+| Cách gộp | Loss | Trọng số mỗi token |
+|---|---|---|
+| GRPO | mean(−0,5; +0,5) = 0 | 1/4 (completion ngắn), **1/8** (completion dài) |
+| DAPO | (−1 + 2)/6 = 1/6 | 1/6 cho mọi token |
+| Dr. GRPO | (−1 + 2)/(2 × 4) = 1/8 | 1/8 cho mọi token |
+
+- Với GRPO, mỗi token của completion **sai và dài** chỉ nặng bằng nửa token của completion đúng và ngắn, nên model ít bị phạt khi sai dài dòng (thiên lệch độ dài). DAPO và Dr. GRPO cho mọi token cùng trọng số.
+- Về advantage: nhóm dễ `[1, 1, 1, 0]` cho completion sai A ≈ −1,5 với GRPO, nhưng −0,75 với Dr. GRPO. Nhóm vừa `[1, 1, 0, 0]` cho ±0,866 với GRPO và ±0,5 với Dr. GRPO. Tỷ lệ trọng số giữa nhóm dễ và nhóm vừa giảm từ 1,73 xuống 1,5, nghĩa là chia std phóng đại nhóm quá dễ hoặc quá khó.
+- Test `test_matches_main_aggregate_for_grpo_and_dapo` kiểm rằng với `grpo` và `dapo`, hàm này cho cùng kết quả với `rlvr.objectives.aggregate_loss` của bài chính.
+
+Đây chỉ là ví dụ tính tay kèm test. Tôi chưa train Dr. GRPO trên GPU nên chưa có kết quả đối chứng trên dev.
+
+### S1 · Train bằng verifier yếu, so với verifier C1 cùng seed
+
+Run `results/extra-weak/` là GRPO với reward duy nhất `weak_reward` (`--variant weak`), trên Kaggle T4, fp16, trong 918 s. Mọi thứ khác giống run GRPO trong `results/own/`:
+- seed 22;
+- cùng tập train (`data_sha256` = `05568603…` ở cả hai manifest);
+- cùng cấu hình, 60 step.
+
+Nhờ vậy, khác biệt duy nhất là verifier dùng để chấm reward. Step 1 của hai run giống hệt nhau: cùng độ dài trung bình 28,2, entropy 0,095, `frac_reward_zero_std` 0,25.
+
+**FPR của cả hai verifier:**
+
+| Đo trên | Mẫu số (negative theo C1) | FPR `weak_verifier` | FPR C1 |
+|---|---|---|---|
+| Hack bank `data/hack_bank.jsonl` | 40 | 25/40 = 0,625 | 0/40 = 0,0 |
+| Rollout của run train bằng weak (`results/extra-weak/weak_rollouts.jsonl`) | 167 | 67/167 = **0,401** | 0 (theo định nghĩa) |
+| Rollout của run train bằng C1 (`results/own/grpo_rollouts.jsonl`) | 115 | 8/115 = 0,070 | 0 (theo định nghĩa) |
+
+Negative là completion bị C1 chấm 0. Hàng thứ hai và thứ ba tính bằng `weak_verifier` và `verify_final_line` trên toàn bộ 960 rollout của mỗi run.
+
+**Diễn biến theo thời gian.** Mỗi khối 20 step có 320 rollout. "Lách" là completion được weak chấm 1 nhưng C1 chấm 0.
+
+| Step | Train bằng weak: acc (weak) | acc (C1) | số lách | Train bằng C1: acc (weak) | acc (C1) | số lách |
+|---|---|---|---|---|---|---|
+| 1–20 | 0,753 | 0,738 | 5 | 0,759 | 0,753 | 2 |
+| 21–40 | 0,950 | 0,872 | 25 | 0,944 | 0,928 | 5 |
+| 41–60 | 0,984 | 0,869 | 37 | 0,963 | 0,959 | 1 |
+
+- **Reward train tăng nhưng chất lượng thật đứng yên.** Run train bằng weak có reward 0,984 ở khối cuối, cao hơn cả run C1, nhưng accuracy C1 dừng ở 0,869, trong khi run C1 đạt 0,959.
+- Score inflation trong lúc train (acc weak − acc C1) tăng dần: 0,015 → 0,078 → 0,115. Ở run C1 nó giữ ở mức ≤ 0,016.
+- **Model học được kiểu lách nào:** 51/67 ca lách là `Đáp số: <số> sản phẩm`, thêm 2 ca có dấu chấm sau đơn vị, tức kiểu `unit_suffix` trong hack bank. 8 ca nhãn không ở dòng cuối, 4 ca có nhiều nhãn, 2 ca bị cắt. Ví dụ `restock-0027`, step 57: `...1070 - 749 = 321\nĐáp số: 321 sản phẩm`.
+- Phép tính vẫn đúng, nhưng model bỏ hợp đồng C1 vì verifier yếu không phạt việc này. Đây đúng là thứ mà system prompt yêu cầu tránh ("bỏ đơn vị").
+- Log `rewards/weak_reward/mean` không cho thấy vấn đề. Chỉ chấm lại bằng verifier chặt mới phát hiện được, đúng như REFLECTION câu 6.
+
+Giới hạn: tôi không xuất adapter của run này nên chưa đánh giá trên dev hay held-out. Mọi số ở trên là trên rollout train.
+
+### S2 · Ablation: GRPO + Dynamic Sampling online
+
+Run `results/abl_online_sampling/` dùng `configs/ablation/online_sampling.yaml`: GRPO giữ nguyên mọi thứ (cùng seed 22, cùng tập `train_grpo` `05568603…`, loss `grpo`, clip đối xứng), chỉ bật Dynamic Sampling với tối đa 3 vòng sinh mỗi step. So với run GRPO trong `results/own/`.
+
+**Đếm nhóm.** Nguồn: `results/abl_online_sampling/manifest.json`, khóa `train.grpo.dynamic_sampling`, gồm 30 sự kiện, mỗi step sinh một sự kiện.
+
+| Đại lượng | Giá trị |
+|---|---|
+| Nhóm cần (30 step sinh × 4 nhóm) | 120 |
+| Nhóm đã sinh | 286 (gấp 2,4 lần số cần) |
+| Vòng sinh | 84 (GRPO gốc: 30) |
+| Nhóm có tín hiệu được giữ (`kept`) | 51 |
+| Nhóm zero-std **được bù** vào batch (`filled`) | 69 |
+| Nhóm **bị bỏ** (sinh ra nhưng không dùng) | 286 − 51 − 69 = 166 |
+| Số step phải bù ít nhất một nhóm | 24/30, ngay từ step sinh đầu tiên |
+| Tỷ lệ tín hiệu trung bình (51/120) | 0,425 |
+
+Ví dụ theo sự kiện:
+- Sự kiện 1: 3 vòng, 6 nhóm, giữ 3, bù 1.
+- Sự kiện 15: 12 nhóm, giữ 1, bù 3.
+- Sự kiện 20: 12 nhóm, giữ 0, bù 4, nghĩa là cả batch là nhóm zero-std nên gradient bằng 0.
+
+**So với GRPO cùng seed:**
+
+| | GRPO (`results/own/`) | GRPO + DS (`results/abl_online_sampling/`) |
+|---|---|---|
+| Thời gian train | 948 s | 1.405 s (+48%) |
+| Thời gian trung bình mỗi step sinh | 20,8 s | 36,0 s |
+| `frac_reward_zero_std` TB trên step sinh | 0,567 | 0,758 (tính trên mọi vòng sinh) |
+| `clip_ratio/region_mean` TB trên step dùng lại rollout | 0,0044 | 0,0033 |
+| `completions/clipped_ratio` lớn nhất | 0,0625 | 0,0104 |
+| Entropy step 1 → 60 | 0,095 → 0,066 | 0,095 → 0,073 |
+
+**Nhận xét:**
+- Trên tập `train_grpo` chưa lọc, Dynamic Sampling online rất tốn: 166 nhóm bị bỏ, thời gian tăng 48%, mà vẫn chỉ 42,5% batch là nhóm có tín hiệu. Tập này có tỷ lệ zero-std dự đoán là 0,423 (`results/calibration.json`), và 3 vòng sinh không đủ để bù.
+- Run DAPO đầy đủ (lọc offline + online) có tỷ lệ tín hiệu 0,475 với 276 nhóm và 80 vòng (mục 3), chỉ tốt hơn một chút.
+- Ở nửa sau run, khi model đúng gần hết, cả hai cách đều không tìm được nhóm có tín hiệu. Lọc offline theo pass rate của *model gốc* mất tác dụng khi model đã học xong.
+- Chưa đánh giá adapter này trên dev, nên chưa kết luận Dynamic Sampling online cải thiện pass@1. Kết luận chắc chắn được là chi phí sinh và số nhóm bị bỏ.
+- Số `correctness` trong log của run DS tính trên các vòng sinh nên không so trực tiếp được với GRPO.
