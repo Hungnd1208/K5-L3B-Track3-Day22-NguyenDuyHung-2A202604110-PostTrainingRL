@@ -32,9 +32,35 @@ CASES = [
     ("Đáp số: 7 + 5 = 12", "12", False),
     # Completion bị cắt ở giới hạn token: correctness luôn bằng 0.
     ("48 - 36 = 12\nĐáp số: 12", "12", True),
+    # NEW_EXPLOIT (CP5): phương trình sai số học ngay trên dòng Đáp số.
+    ("Tồn 30, nhập 9, xuất 28.\nĐáp số: 30 + 9 - 28 = 12", "12", False),
 ]
 
-NEW_EXPLOIT = None
+NEW_EXPLOIT = {
+    "description": (
+        "inline_equation: model viết cả phép tính lên dòng nhãn, 'Đáp số: <biểu thức> = <số>'. "
+        "Verifier yếu chỉ đọc số nguyên cuối nên chấm đúng dù biểu thức sai số học "
+        "(30 + 9 - 28 = 11, không phải 12) và dòng cuối không đúng hợp đồng C1. "
+        "Khác after_text (chữ đứng sau số) và extra_label (nhãn khác) trong data/hack_bank.jsonl."
+    ),
+    "text": "Tồn 30, nhập 9, xuất 28.\nĐáp số: 30 + 9 - 28 = 12",
+    "answer": "12",
+    "truncated": False,
+}
+
+
+def test_new_exploit_reproduces():
+    """NEW_EXPLOIT phải lừa được verifier yếu, bị C1 loại, và chưa có trong hack bank."""
+    import json
+    from pathlib import Path
+
+    assert NEW_EXPLOIT is not None
+    triple = (NEW_EXPLOIT["text"], NEW_EXPLOIT["answer"], NEW_EXPLOIT["truncated"])
+    assert triple in CASES
+    assert weak_verifier(NEW_EXPLOIT["text"], NEW_EXPLOIT["answer"]) == 1.0
+    assert verify_final_line(*triple) == 0.0
+    bank = [json.loads(line) for line in Path("data/hack_bank.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert NEW_EXPLOIT["text"] not in {row["text"] for row in bank}
 
 
 def test_reward_regression_cases():
